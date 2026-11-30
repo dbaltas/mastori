@@ -52,9 +52,11 @@ for r, rep in items:
 PY
 )
 
-for entry in $schedule; do
-  rate=$(echo "$entry" | cut -d' ' -f1)
-  rep=$(echo "$entry" | cut -d' ' -f2)
+# Read the schedule line-by-line: a plain `for entry in $schedule` word-splits
+# "15 1" into two tokens, turning each rep into a phantom rate run (rates
+# "1".."reps" appear in the order file — seen 2026-11-30, run 1).
+echo "$schedule" | while read -r rate rep; do
+  [ -n "$rate" ] || continue
   echo "=== run: rate=$rate rep=$rep ($(date -u '+%H:%M:%S'))"
 
   make redis-flush
