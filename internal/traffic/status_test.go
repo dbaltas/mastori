@@ -159,7 +159,7 @@ func TestRunWarmupOnlyFailuresValid(t *testing.T) {
 	}
 }
 
-func TestRunInterruptionFlagLifecycle(t *testing.T) {
+func TestRunInterruptionCounterLifecycle(t *testing.T) {
 	mr := miniredis.RunT(t)
 
 	out := t.TempDir() + "/results.jsonl"
@@ -181,39 +181,45 @@ func TestRunInterruptionFlagLifecycle(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if summary.Status != StatusValid {
-		t.Errorf("status without flag = %q, want valid", summary.Status)
+		t.Errorf("status without counter = %q, want valid", summary.Status)
+	}
+	if summary.InterruptsAtStart != 0 || summary.InterruptsAtEnd != 0 {
+		t.Errorf("interrupts = %d/%d, want 0/0", summary.InterruptsAtStart, summary.InterruptsAtEnd)
 	}
 
-	// A stale flag from a previous incident is snapshotted and cleared at
-	// run start: it must not invalidate this run (03-scheduler-core #3 —
-	// one reclaim must not mark every run in the flag's remaining TTL
-	// invalid), but it stays visible in the summary.
-	mr.Set("run:interrupted", "1")
+	// A stale counter from a previous incident is read at start and left
+	// alone: both sides of the run see the same value, so the run stays
+	// valid and the history is preserved (03-scheduler-core #3 — one
+	// reclaim must not poison later runs, and a DEL would wipe evidence).
+	if _, err := mr.Incr("run:interrupted", 7); err != nil {
+		t.Fatalf("pre-set counter: %v", err)
+	}
 	summary, err = Run(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("Run after stale flag: %v", err)
+		t.Fatalf("Run after stale counter: %v", err)
 	}
 	if summary.Status != StatusValid {
-		t.Errorf("status with stale flag = %q, want valid", summary.Status)
+		t.Errorf("status with stale counter = %q, want valid", summary.Status)
 	}
-	if !summary.InterruptedBeforeRun {
-		t.Error("interrupted_before_run not recorded for the stale flag")
+	if summary.InterruptsAtStart != 7 || summary.InterruptsAtEnd != 7 {
+		t.Errorf("interrupts = %d/%d, want 7/7", summary.InterruptsAtStart, summary.InterruptsAtEnd)
 	}
-	if mr.Exists("run:interrupted") {
-		t.Error("stale flag was not cleared at run start")
+	if v, _ := mr.Get("run:interrupted"); v != "7" {
+		t.Errorf("counter = %q after run, want 7 (never cleared)", v)
 	}
 	if summary.Failures != 0 {
 		t.Errorf("expected zero request failures, got %d", summary.Failures)
 	}
 
-	// An interruption during the run still invalidates: the flag is set
-	// (as the scheduler would on reclaim) while requests are in flight.
+	// An interruption during the run still invalidates: the counter is
+	// bumped (as the scheduler does on reclaim) while requests are in
+	// flight.
 	interruptOnce := make(chan struct{})
 	close(interruptOnce)
 	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-interruptOnce:
-			mr.Set("run:interrupted", "1")
+			_, _ = mr.Incr("run:interrupted", 1)
 		default:
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -226,19 +232,22 @@ func TestRunInterruptionFlagLifecycle(t *testing.T) {
 	cfg.OutputPath = out2
 	summary, err = Run(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("Run with mid-run flag: %v", err)
+		t.Fatalf("Run with mid-run bump: %v", err)
 	}
 	if summary.Status != StatusInvalid {
-		t.Errorf("status with mid-run flag = %q, want invalid", summary.Status)
+		t.Errorf("status with mid-run bump = %q, want invalid", summary.Status)
 	}
 	if s := readSummaryFile(t, SummaryPath(out2)); s.Status != StatusInvalid {
 		t.Errorf("summary file status = %q, want invalid", s.Status)
 	}
+	if summary.InterruptsAtStart != 7 || summary.InterruptsAtEnd <= 7 {
+		t.Errorf("interrupts = %d/%d, want start 7 and end > 7", summary.InterruptsAtStart, summary.InterruptsAtEnd)
+	}
 	if summary.Errors["interrupted"] != 1 {
 		t.Errorf("errors[interrupted] = %d, want 1", summary.Errors["interrupted"])
 	}
-	if summary.InterruptedBeforeRun {
-		t.Error("interrupted_before_run must be false when the flag appears mid-run")
+	if v, _ := mr.Get("run:interrupted"); v == "7" {
+		t.Error("counter did not move mid-run")
 	}
 }
 

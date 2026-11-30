@@ -241,12 +241,13 @@ error/edge cases.
   investigation). With current caps vLLM's own admission cap is
   unreachable in-cluster; reaching it needs TRAFFIC_MAX_INFLIGHT and
   API MAX_INFLIGHT > ~2500.
-- [ ] promcapture default-match anchoring bug fixed
-  (`vllm:.*|DCGM_.*|mastori_.*`, `TestDefaultMatchAnchoredNames`) —
-  working tree, needs commit+push; CI workflow for cmd/promcapture
-  under the paths-filter rule.
+- [x] promcapture default-match anchoring bug fixed
+  (`vllm:.*|DCGM_.*|mastori_.*`, `TestDefaultMatchAnchoredNames`).
+  Done 2026-11-30: on main (`2cef61c`, CI workflow in the tf merge);
+  push pending with the rest of main.
 - [ ] Export-before-destroy for this session done for metrics+runs+
-  provenance; **results submodule commit/push + story still open**
+  provenance; results submodule committed (`2e44ea9`, story included,
+  pointer bumped in `d2a5584`) — **only the push is open**
   (Milestone 2 "formal experiment dir" item).
 
 
@@ -405,7 +406,10 @@ by `scripts/story-numbers.py` (review 05 §6 analysis rule). Results still in
   cache control or ≥10× unique prompts (M1), direct `vllm bench serve`
   baseline (M3), Poisson arrivals (M2), scrape ≤ 5 s, DCGM diag (M7),
   billing log (M8), and the `skipped_offered` 1–6 root cause on valid
-  runs. Cap × `max_num_seqs` sweep still pending (H5).
+  runs (root-caused 2026-11-30: accounting artifact — the schedule never
+  sends at the window start, once per step segment, while offered counted
+  the analytic integral; fixed with exact `scheduled_requests` in the
+  summary, schema 0.3). Cap × `max_num_seqs` sweep still pending (H5).
 
 ### Benchmark methodology review 2026-11-24 (mastori-notes/review-2026-11-24/05-benchmark-methodology.md)
 
@@ -447,15 +451,23 @@ by `scripts/story-numbers.py` (review 05 §6 analysis rule). Results still in
   preflight worker counts). Still open: the story rewrites (H4) and the
   closed-loop/goodput protocol (H6/H7) for the re-baseline.
 
-- [ ] **Architecture code review.** Full pass over the system boundaries
-  (traffic → API → Redis → scheduler → worker/adapter → vLLM, plus the
-  dataset cache and provider layout) before Milestone 3 porting: interfaces
-  worth extracting vs. the "three concrete implementations first" rule,
-  error/recovery paths, coupling that the kustomize overlays hide.
-- [ ] **Golang code review.** Idiomatic pass over `cmd/` + `internal/`
-  (traffic runner, scheduler, worker, datasets, fakegpu): context/timeout
-  handling, goroutine lifetimes, error wrapping, test coverage gaps
-  flagged in the local-quality items above.
+- [x] **Review follow-ups (2026-11-30, P1 #10/#11 + worker B3):**
+  `run:interrupted` is now a monotonic Redis counter — the scheduler INCRs
+  on reclaim (no TTL; 03 review #3), the driver reads it at run start and
+  finalize and invalidates only when it moved (`interrupts_at_start/end`,
+  stale history no longer taints later runs, concurrent runs comparable).
+  Resolved config + traffic-binary git SHA were already embedded in every
+  summary (`RunConfig`, vcs rev/modified). Worker sets the chunk-stream
+  TTL with the terminal error chunk (was deferred to process return, so a
+  failed job was observable as failed-but-un-expired). Schema bumped to
+  0.3; `go test -race` clean.
+- [x] **Architecture code review** — done 2026-11-24 as
+  `mastori-notes/review-2026-11-24/` (system boundaries, scheduler
+  position, provider layout); fixes landed on main 2026-11-24/30, the
+  deliberate deferrals stay in the infra section above.
+- [x] **Golang code review** — same review, files 02/03/06 (context and
+  timeouts, goroutine lifetimes, error wrapping, test gaps); fixes landed
+  on main 2026-11-24/30.
 
 ### Infra review 2026-11-24 (mastori-notes/review-2026-11-24/04-infra-terraform-k8s-ci.md)
 

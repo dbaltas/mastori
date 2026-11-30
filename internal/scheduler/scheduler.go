@@ -41,8 +41,7 @@ type Config struct {
 	NoWorkerBackoff    time.Duration // wait between attempts when no worker is eligible
 	StatsInterval      time.Duration // gauge refresh interval
 	ReclaimInterval    time.Duration // dead-worker reclaim pass interval
-	InterruptKey       string        // Redis key set when a reclaim invalidates a run
-	InterruptTTL       time.Duration // TTL of the interruption flag
+	InterruptKey       string        // Redis key holding the monotonic interruption counter
 	// WorkerQueueLimit is the admission cap: a worker is only dispatched to
 	// while its stream holds fewer than this many unfinished jobs (queued
 	// plus running). When every worker is at the cap the job waits in the
@@ -84,9 +83,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.InterruptKey == "" {
 		c.InterruptKey = "run:interrupted"
-	}
-	if c.InterruptTTL <= 0 {
-		c.InterruptTTL = 6 * time.Hour
 	}
 	return c
 }
@@ -504,11 +500,15 @@ func (s *Scheduler) reclaimStream(ctx context.Context, key, workerID string) err
 	}
 	delete(s.reclaimWarned, workerID)
 
-	// A reclaim means an inference slot was lost mid-run: mark any in
-	// progress benchmark run invalid so the traffic driver fails the run
-	// instead of reporting numbers spanning a reclaimed slot.
-	if err := s.client.Set(ctx, s.cfg.InterruptKey, "1", s.cfg.InterruptTTL).Err(); err != nil {
-		s.logger.Warn("set interruption flag failed", "error", err)
+	// A reclaim means an inference slot was lost mid-run: bump the
+	// monotonic interruption counter so any run spanning the bump is
+	// invalidated (the traffic driver reads the counter at run start and
+	// at finalize). No TTL: the counter is history, not a sticky flag
+	// (03-scheduler-core #3) — a stale value from a previous incident
+	// appears on both sides of a later run and concurrent runs stay
+	// comparable.
+	if err := s.client.Incr(ctx, s.cfg.InterruptKey).Err(); err != nil {
+		s.logger.Warn("increment interruption counter failed", "error", err)
 	}
 	s.m.Reclaims.Inc()
 	s.logger.Info("reclaimed dead worker stream", "worker", workerID, "moved", moved, "dropped", dropped)

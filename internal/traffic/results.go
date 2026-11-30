@@ -15,7 +15,14 @@ import (
 // 0.2: latency_us/ttft_us replaced the truncated *_ms fields, ttft gained
 // the pre-header path and a has_ttft flag, and tpot/first/last chunk
 // timestamps plus tokens_out_source were added.
-const SchemaVersion = "0.2"
+// 0.3: added scheduled_requests (the exact count of measured-window
+// arrivals the sender clock scheduled); skipped_offered is now
+// scheduled_requests - requests - skipped_backpressure, so it is 0 on a
+// healthy run instead of an analytic-vs-realized residual. The sticky
+// run:interrupted flag (interrupted_before_run) was replaced by a
+// monotonic Redis counter read at run start and finalize
+// (interrupts_at_start/interrupts_at_end).
+const SchemaVersion = "0.3"
 
 // Record is one per-request observation written to the results JSONL file.
 type Record struct {

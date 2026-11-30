@@ -731,14 +731,15 @@ func TestRunSummaryReportsOfferedAndSkipped(t *testing.T) {
 		t.Fatalf("test setup wrong: no backpressure skip (%d sent vs %d offered)", summary.Requests, summary.OfferedRequests)
 	}
 	// skipped_backpressure counts arrivals the 3-slot semaphore refused
-	// before they could be sent; skipped_offered is only the residual
-	// schedule-vs-clock error.
+	// before they could be sent; skipped_offered counts scheduled
+	// arrivals that were neither sent nor refused (0 unless sends were
+	// lost, e.g. cancelled mid-flight).
 	if summary.SkippedBackpressure == 0 {
 		t.Errorf("skipped_backpressure = %d, want > 0 under a 3-slot cap at 100 req/s", summary.SkippedBackpressure)
 	}
-	if total := summary.Requests + summary.SkippedOffered + summary.SkippedBackpressure; total != summary.OfferedRequests {
-		t.Errorf("offered %d != sent %d + skipped_offered %d + skipped_backpressure %d",
-			summary.OfferedRequests, summary.Requests, summary.SkippedOffered, summary.SkippedBackpressure)
+	if summary.ScheduledRequests != summary.Requests+summary.SkippedOffered+summary.SkippedBackpressure {
+		t.Errorf("scheduled %d != sent %d + skipped_offered %d + skipped_backpressure %d",
+			summary.ScheduledRequests, summary.Requests, summary.SkippedOffered, summary.SkippedBackpressure)
 	}
 	// requested_rate must be the steps average, not the base rate flag.
 	if summary.RequestedRate != 100 {
@@ -777,11 +778,81 @@ func TestRunSummaryRequestedRateIsStepsAverage(t *testing.T) {
 	if summary.OfferedRequests != 10 {
 		t.Errorf("offered_requests = %d, want 10", summary.OfferedRequests)
 	}
-	// Off-by-one boundary slack is possible when the last scheduled send
-	// lands exactly on the window edge; anything beyond that is an
-	// accounting bug.
-	if summary.SkippedOffered > 1 {
-		t.Errorf("skipped_offered = %d, want <=1 on an unloaded run", summary.SkippedOffered)
+	// A healthy unloaded run sends everything it scheduled: the residual
+	// must be exactly zero, not a boundary-slack allowance.
+	if summary.SkippedOffered != 0 {
+		t.Errorf("skipped_offered = %d, want 0 on an unloaded run", summary.SkippedOffered)
+	}
+	if summary.ScheduledRequests != summary.Requests {
+		t.Errorf("scheduled_requests = %d, sent = %d, want equal", summary.ScheduledRequests, summary.Requests)
+	}
+}
+
+func TestScheduledRequestsExactOnHealthyRun(t *testing.T) {
+	// skipped_offered used to compare the analytic offered count against
+	// sent requests; the schedule never sends at the window start (once
+	// per step segment), so valid runs carried a constant 1–6 residual
+	// that was accounting, not lost traffic (root-caused 2026-11-30). The
+	// summary now records the exact scheduled count, so a healthy run
+	// reports skipped_offered = 0.
+	for name, tc := range map[string]struct {
+		pattern  func(*Config)
+		offered  int
+		schedEss int // exact scheduled count; -1 when it may vary
+	}{
+		"constant": {
+			pattern:  func(c *Config) { c.Rate = 100 },
+			offered:  15, // 100 req/s x 150ms
+			schedEss: 14, // arrivals at 10..140ms: no send at the window start
+		},
+		"steps": {
+			pattern: func(c *Config) {
+				c.Steps = []StepSeg{
+					{Rate: 25, Duration: 75 * time.Millisecond},
+					{Rate: 75, Duration: 75 * time.Millisecond},
+				}
+			},
+			offered:  8, // 25x75ms + 75x75ms = 1.875 + 5.625
+			schedEss: -1,
+		},
+		"poisson": {
+			pattern:  func(c *Config) { c.Rate = 100; c.Arrival = "poisson"; c.Seed = 42 },
+			offered:  15, // expectation
+			schedEss: -1, // realization varies around it
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := fakeAPI(t, time.Millisecond, http.StatusOK)
+			out := t.TempDir() + "/results.jsonl"
+			cfg := &Config{
+				URL:        srv.URL,
+				Rows:       []Row{{Dataset: "d", Index: 0, Text: "p"}},
+				Weights:    map[string]float64{"d": 1},
+				Seed:       1,
+				Duration:   150 * time.Millisecond,
+				Timeout:    5 * time.Second,
+				OutputPath: out,
+			}
+			tc.pattern(cfg)
+
+			summary, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if summary.OfferedRequests != tc.offered {
+				t.Errorf("offered_requests = %d, want %d", summary.OfferedRequests, tc.offered)
+			}
+			if tc.schedEss >= 0 && summary.ScheduledRequests != tc.schedEss {
+				t.Errorf("scheduled_requests = %d, want %d", summary.ScheduledRequests, tc.schedEss)
+			}
+			if summary.SkippedOffered != 0 {
+				t.Errorf("skipped_offered = %d, want 0 on a healthy run", summary.SkippedOffered)
+			}
+			if summary.ScheduledRequests != summary.Requests+summary.SkippedBackpressure {
+				t.Errorf("scheduled %d != sent %d + backpressure %d",
+					summary.ScheduledRequests, summary.Requests, summary.SkippedBackpressure)
+			}
+		})
 	}
 }
 

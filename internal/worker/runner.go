@@ -255,7 +255,11 @@ func (r *Runner) process(ctx context.Context, job queue.Job, entryID string) {
 // publishError writes a terminal error chunk (done=true, error=<reason>) so
 // WaitResult fails fast with queue.ErrJobFailed and the SSE stream can carry
 // the real reason to the client. It uses a fresh context: the job context may
-// already be canceled, but the reason must still reach the client.
+// already be canceled, but the reason must still reach the client. The chunk
+// stream TTL is set here, not at process return: the terminal chunk is the
+// moment the client observes the failure, and the stream must never be
+// observable as failed but un-expired (02 review B3). The process defer
+// stays as the safety net for the other outcomes.
 func (r *Runner) publishError(job queue.Job, genErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -270,6 +274,10 @@ func (r *Runner) publishError(job queue.Job, genErr error) {
 		Approx: true,
 	}).Err(); err != nil {
 		r.logger.Warn("publish error chunk failed", "job_id", job.ID, "error", err)
+		return
+	}
+	if r.cfg.ChunksTTL > 0 {
+		r.expireChunks(job.ID)
 	}
 }
 

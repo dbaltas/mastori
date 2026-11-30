@@ -310,9 +310,12 @@ func TestRunnerPublishesTerminalErrorChunk(t *testing.T) {
 	}
 
 	// The failed job's chunk stream must still get a TTL, not leak forever.
-	if ttl := chunkTTL(t, h, "job-fail"); ttl <= 0 {
-		t.Errorf("chunk stream TTL after generator error = %v, want expiry", ttl)
-	}
+	// publishError sets it right after the terminal chunk, so WaitResult
+	// and the expiry are two independent commands: wait briefly rather
+	// than racing the publisher goroutine.
+	waitFor(t, "chunk stream TTL after generator error", func() bool {
+		return chunkTTL(t, h, "job-fail") > 0
+	})
 }
 
 func TestRunnerChunksTTLCustomValue(t *testing.T) {

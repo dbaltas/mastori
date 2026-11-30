@@ -78,10 +78,13 @@ type Config struct {
 	// RedisAddr enables the interruption-flag check at finalize time
 	// (REDIS_ADDR, like the other components); empty disables it.
 	RedisAddr string
-	// InterruptKey is the Redis key whose presence marks an infra-level
-	// interruption that invalidates the run. A single global flag: the
-	// scheduler sets it when it reclaims a dead worker's stranded jobs.
-	// Concurrent benchmark runs are not a supported scenario.
+	// InterruptKey is the Redis key holding the monotonic interruption
+	// counter. The scheduler INCRs it when it reclaims a dead worker's
+	// stranded jobs; the driver reads it at run start and at finalize and
+	// invalidates the run only when the counter moved in between. The
+	// counter is never cleared, so a stale interruption from a previous
+	// incident appears identically on both sides and concurrent runs stay
+	// comparable.
 	InterruptKey string
 }
 
@@ -274,12 +277,22 @@ type Summary struct {
 	RequestedRate    float64 `json:"requested_rate,omitempty"`
 	AchievedSendRate float64 `json:"achieved_send_rate"`
 	// OfferedRequests is the schedule-implied arrival count for the
-	// measured window (expected for Poisson); SkippedOffered is how many
-	// of those were neither sent nor rejected by the in-flight semaphore
-	// — the residual schedule-vs-clock error (open-loop only; closed-loop
-	// reports neither). SkippedBackpressure counts arrivals the semaphore
-	// refused before they could be sent.
+	// measured window (an expectation for Poisson; open-loop only,
+	// closed-loop reports none of these). ScheduledRequests is the exact
+	// count of arrivals the sender clock scheduled in that window, so the
+	// two differ only by the pattern's sampling noise. SkippedOffered is
+	// how many scheduled arrivals were neither sent nor refused by the
+	// in-flight semaphore — 0 on a healthy run, non-zero when sends were
+	// lost (e.g. cancelled mid-flight at shutdown). SkippedBackpressure
+	// counts arrivals the semaphore refused before they could be sent.
+	//
+	// The pre-0.3 skipped_offered compared the analytic offered count
+	// against sent requests; the schedule never sends at the window start
+	// (once per step segment), so valid runs carried a constant 1–6
+	// residual that was accounting, not lost traffic (root-caused
+	// 2026-11-30).
 	OfferedRequests     int     `json:"offered_requests,omitempty"`
+	ScheduledRequests   int     `json:"scheduled_requests,omitempty"`
 	SkippedOffered      int     `json:"skipped_offered,omitempty"`
 	SkippedBackpressure int     `json:"skipped_backpressure,omitempty"`
 	Throughput          float64 `json:"throughput_rps"`
@@ -332,10 +345,15 @@ type Summary struct {
 	// DatasetManifestSHA256 identifies the seed data the run replayed
 	// (SHA-256 of the dataset manifest), empty when unknown.
 	DatasetManifestSHA256 string `json:"dataset_manifest_sha256,omitempty"`
-	// InterruptedBeforeRun records whether the infra-level interruption
-	// flag was already set when the run started (it is cleared afterwards,
-	// so the finalize check reflects only interruptions during this run).
-	InterruptedBeforeRun bool `json:"interrupted_before_run,omitempty"`
+	// InterruptsAtStart/InterruptsAtEnd are the monotonic interruption
+	// counter read when the run started and at finalize (recorded only
+	// when Redis is configured). A move between the two invalidates the
+	// run: the scheduler INCRs the counter when it reclaims a dead
+	// worker's stranded jobs mid-run. The counter is never cleared, so a
+	// stale value from a previous incident appears on both sides and does
+	// not taint this run.
+	InterruptsAtStart int64 `json:"interrupts_at_start,omitempty"`
+	InterruptsAtEnd   int64 `json:"interrupts_at_end,omitempty"`
 }
 
 // accumulator collects counters from concurrent send goroutines.
@@ -489,6 +507,7 @@ type runner struct {
 
 	sem                 chan struct{}
 	seq                 atomic.Int64
+	scheduled           atomic.Int64
 	skippedBackpressure atomic.Int64
 }
 
@@ -576,17 +595,11 @@ func Run(ctx context.Context, cfg *Config) (*Summary, error) {
 		}
 	}
 
-	// Interruption flag lifecycle: snapshot and clear a stale flag at run
-	// start, so the finalize check reflects only interruptions that happen
-	// during this run (a previous incident must not invalidate every run
-	// for the flag's remaining TTL).
-	var interruptedBeforeRun bool
-	if cfg.RedisAddr != "" {
-		interruptedBeforeRun = checkInterrupted(cfg)
-		if interruptedBeforeRun {
-			clearInterrupted(cfg)
-		}
-	}
+	// Interruption counter: read once at run start and again at finalize.
+	// The counter is monotonic and never cleared, so a stale interruption
+	// from a previous incident appears on both sides and does not
+	// invalidate this run; only a counter move during the run does.
+	interruptsAtStart, haveStart := readInterrupts(cfg)
 
 	fileWriter, err := NewResultWriter(cfg.OutputPath)
 	if err != nil {
@@ -705,6 +718,11 @@ func Run(ctx context.Context, cfg *Config) (*Summary, error) {
 					return false
 				case <-timer.C:
 				}
+				// The arrival happened: count it exactly. Warmup arrivals
+				// are outside the measured window and stay uncounted.
+				if !warmup {
+					r.scheduled.Add(1)
+				}
 				select {
 				case <-sendCtx.Done():
 					return false
@@ -807,21 +825,33 @@ func Run(ctx context.Context, cfg *Config) (*Summary, error) {
 	s.Config = cfg.RunConfig()
 	s.VCSRev = cfg.VCSRev
 	s.VCSModified = cfg.VCSModified
-	s.InterruptedBeforeRun = interruptedBeforeRun
 	if cfg.Concurrency == 0 {
-		// Open-loop: offered is the schedule-implied arrival count for the
-		// measured window, and requested_rate is the true offered average
-		// (with steps, cfg.Rate is just the base flag, not what was
-		// scheduled). skipped_backpressure is reported separately; the
-		// residual gap is the schedule-vs-clock error.
+		// Open-loop: offered_requests is the schedule-implied expected
+		// count and requested_rate the true offered average (with steps,
+		// cfg.Rate is just the base flag, not what was scheduled);
+		// scheduled_requests is the exact count the sender clock produced.
+		// skipped_backpressure is reported separately; the residual
+		// scheduled-vs-sent gap is real lost traffic.
 		s.OfferedRequests = int(math.Round(offered))
+		s.ScheduledRequests = int(r.scheduled.Load())
 		s.SkippedBackpressure = int(r.skippedBackpressure.Load())
-		if residual := s.OfferedRequests - s.Requests - s.SkippedBackpressure; residual > 0 {
+		if residual := s.ScheduledRequests - s.Requests - s.SkippedBackpressure; residual > 0 {
 			s.SkippedOffered = residual
 		}
 		s.RequestedRate = offered / cfg.Duration.Seconds()
 	}
-	interrupted := checkInterrupted(cfg)
+	s.InterruptsAtStart = interruptsAtStart
+	var interrupted bool
+	if haveStart {
+		end, ok := readInterrupts(cfg)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "warning: interruption counter unreadable at finalize; infra interruptions during the run are not detected\n")
+			s.InterruptsAtEnd = interruptsAtStart
+		} else {
+			s.InterruptsAtEnd = end
+			interrupted = end != interruptsAtStart
+		}
+	}
 	if interrupted {
 		s.Errors["interrupted"]++
 	}
@@ -861,38 +891,27 @@ func maxBackoff(prev time.Duration) time.Duration {
 	return time.Second
 }
 
-// checkInterrupted reports whether the infra-level interruption flag is set
-// in Redis. Without a Redis address (or if the check fails) the run is not
-// considered interrupted: request failures remain the observable signal.
-func checkInterrupted(cfg *Config) bool {
+// readInterrupts returns the monotonic interruption counter and whether it
+// was read. Without a Redis address the counter is not configured and the
+// run cannot be checked: request failures remain the observable signal. A
+// missing key counts as 0.
+func readInterrupts(cfg *Config) (int64, bool) {
 	if cfg.RedisAddr == "" {
-		return false
+		return 0, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = client.Close() }()
-	_, err := client.Get(ctx, cfg.InterruptKey).Result()
+	v, err := client.Get(ctx, cfg.InterruptKey).Int64()
 	if err == nil {
-		return true
+		return v, true
 	}
 	if !errors.Is(err, redis.Nil) {
-		fmt.Fprintf(os.Stderr, "warning: read interruption flag: %v\n", err)
+		fmt.Fprintf(os.Stderr, "warning: read interruption counter: %v\n", err)
+		return 0, false
 	}
-	return false
-}
-
-// clearInterrupted deletes the interruption flag, so a stale flag from a
-// previous incident does not invalidate this run. Failures are warnings:
-// a leftover flag still shows up in the finalize check.
-func clearInterrupted(cfg *Config) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	client := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
-	defer func() { _ = client.Close() }()
-	if err := client.Del(ctx, cfg.InterruptKey).Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: clear interruption flag: %v\n", err)
-	}
+	return 0, true
 }
 
 func buildPattern(cfg *Config) Pattern {

@@ -466,13 +466,15 @@ func TestReclaimsStrandedJobsFromDeadWorker(t *testing.T) {
 	}
 	val, err := h.client.Get(context.Background(), "run:interrupted").Result()
 	if err != nil {
-		t.Fatalf("interruption flag not set: %v", err)
+		t.Fatalf("interruption counter not incremented: %v", err)
 	}
 	if val != "1" {
-		t.Errorf("interruption flag value = %q, want 1", val)
+		t.Errorf("interruption counter = %q, want 1", val)
 	}
-	if ttl := h.mr.TTL("run:interrupted"); ttl <= 0 {
-		t.Errorf("interruption flag TTL = %v, want positive", ttl)
+	// The counter is monotonic history, not a sticky flag: it must never
+	// expire (03-scheduler-core #3).
+	if ttl := h.mr.TTL("run:interrupted"); ttl != 0 {
+		t.Errorf("interruption counter TTL = %v, want 0 (persistent)", ttl)
 	}
 }
 
