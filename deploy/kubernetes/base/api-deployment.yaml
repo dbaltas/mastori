@@ -19,7 +19,12 @@ spec:
         mastori/pool: cpu
       automountServiceAccountToken: false
       securityContext:
+        # Numeric UID/GID (distroless nonroot = 65532): the kubelet cannot
+        # verify runAsNonRoot against the image's non-numeric "nonroot" user
+        # and CreateContainerConfigErrors forever (seen 2026-11-30).
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       # Drain window in cmd/api = REQUEST_TIMEOUT (60s) + 5s buffer; the kube

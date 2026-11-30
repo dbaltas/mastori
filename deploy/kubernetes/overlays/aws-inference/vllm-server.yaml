@@ -73,7 +73,15 @@ spec:
             - -c
             - |
               set -e
-              cp -a /weights/. /models/
+              # The busybox bake (K-H2) tars the model files at the image
+              # ROOT (-C /work/weights .), not under /weights — copy by name
+              # (seen 2026-11-30: cp -a /weights/. fails "can't stat").
+              cp -a /config.json /generation_config.json /merges.txt \
+                    /model-00001-of-00003.safetensors \
+                    /model-00002-of-00003.safetensors \
+                    /model-00003-of-00003.safetensors \
+                    /model.safetensors.index.json /tokenizer.json \
+                    /tokenizer_config.json /vocab.json /models/
               test -f /models/model.safetensors.index.json
               du -sh /models
           resources:

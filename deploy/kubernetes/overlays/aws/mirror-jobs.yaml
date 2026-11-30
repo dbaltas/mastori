@@ -122,6 +122,17 @@ spec:
               d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101  tokenizer_config.json
               ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  vocab.json
               EOF
+              # Fetch the files at the pinned revision, then verify. The
+              # verification-only path here before baked an empty dir and
+              # failed every sha256sum with "can't open" (seen 2026-11-30).
+              for f in config.json generation_config.json merges.txt \
+                       model-00001-of-00003.safetensors \
+                       model-00002-of-00003.safetensors \
+                       model-00003-of-00003.safetensors \
+                       model.safetensors.index.json tokenizer.json \
+                       tokenizer_config.json vocab.json; do
+                curl -fsSL --retry 5 -o "$f" "$base/$f"
+              done
               sha256sum -c /work/weights.sha256 || exit 1
               # crane: pinned release + sha256 (review K-M1).
               case $(uname -m) in

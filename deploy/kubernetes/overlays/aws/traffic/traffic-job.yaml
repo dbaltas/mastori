@@ -35,7 +35,12 @@ spec:
       nodeSelector:
         mastori/pool: cpu
       securityContext:
+        # Numeric UID/GID (distroless nonroot = 65532): the kubelet cannot
+        # verify runAsNonRoot against the image's non-numeric "nonroot" user
+        # and CreateContainerConfigErrors forever (seen 2026-11-30).
         runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         fsGroup: 65532 # nonroot's gid: the distroless containers need group write on /data
         seccompProfile:
           type: RuntimeDefault
