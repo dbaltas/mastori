@@ -2,16 +2,20 @@
 # Randomized benchmark protocol (review 2026-11-24, 05 §6 / H7): the 11-22/23
 # sessions ran configs in ascending order, N=1, 30s windows, no warmup, no
 # restarts. This script runs the fix: a shuffled list of rate configs and
-# repetitions, a discarded warmup per run, a Redis flush between runs, and an
-# engine restart between configs (reset prefix cache / KV state), recording
-# the executed order so results stay attributable.
+# repetitions, a discarded warmup per run, and a Redis flush between runs,
+# recording the executed order so results stay attributable.
+#
+# Engine restarts are opt-in since 2026-11-30: prefix caching is pinned OFF
+# at the engine (vllm-server.yaml), so cross-run prefix/KV contamination is
+# gone and the between-config restart (weights re-copy + engine init, ~3-5
+# min) is not needed. Set RESTART_ENGINE=1 to restore it (H7 strict mode).
 #
 # Usage: EXPERIMENT=20261124-randomized-protocol-pilot scripts/randomized-protocol.sh
 #
 # Env overrides: RATES="5 10 20 40" REPS=3 RUN_DURATION=2m WARMUP=30s
 #                ORDER_SEED=42 WORKLOAD=short MAX_TOKENS=256
-#                RESTART_ENGINE=0 skips the between-config engine restart
-#                (e.g. while GPU node changes are off-limits).
+#                RESTART_ENGINE=1 restarts the engine before the first rep
+#                of each rate (weights reload, ~3-5 min per rate).
 set -euo pipefail
 
 EXPERIMENT="${EXPERIMENT:?set EXPERIMENT=<name>, e.g. 20261124-randomized-protocol-pilot}"
@@ -22,7 +26,7 @@ WARMUP="${WARMUP:-30s}"
 ORDER_SEED="${ORDER_SEED:-42}"
 WORKLOAD="${WORKLOAD:-short}"
 MAX_TOKENS="${MAX_TOKENS:-256}"
-RESTART_ENGINE="${RESTART_ENGINE:-1}"
+RESTART_ENGINE="${RESTART_ENGINE:-0}"
 
 # Append-mode: repeated invocations with the same EXPERIMENT accumulate
 # reps in one order file (a second set should re-shuffle via ORDER_SEED).
@@ -55,8 +59,8 @@ for entry in $schedule; do
 
   make redis-flush
 
-  # Engine restart before the first rep of each rate: vLLM keeps prefix-cache
-  # and KV state across runs; the review flags cross-run contamination (H7).
+  # Engine restart before the first rep of each rate, opt-in (default off
+  # since 2026-11-30: prefix caching is pinned off, no cross-run state).
   if [ "$RESTART_ENGINE" = "1" ] && ! grep -q "rate=$rate " "$order_file"; then
     echo "--- restarting vllm engine (first rep of rate $rate)"
     kubectl -n mastori rollout restart deployment/vllm deployment/vllmworker

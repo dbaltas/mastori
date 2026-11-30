@@ -124,9 +124,13 @@ spec:
             # Fixed seed to match TRAFFIC_SEED=42 and temperature=0 runs.
             - --seed
             - "42"
-            # Pinned ON (v1-engine defaults as of v0.34) — a release that
-            # flips either default would change the benchmark silently.
-            - --enable-prefix-caching
+            # Pinned OFF (2026-11-30 cap sweep, review M1): cache hits from the
+            # replayed MMLU pool inflated prefill work; decode numbers are
+            # unaffected (max_tokens=256 + ignore_eos makes them decode-bound).
+            # The v1-engine default as of v0.34 is ON — the explicit --no-
+            # keeps a release default-flip from changing the benchmark
+            # silently. Restoring requires a recorded experiment.
+            - --no-enable-prefix-caching
             - --enable-chunked-prefill
           ports:
             - containerPort: 8000
