@@ -81,7 +81,7 @@ echo "$schedule" | while read -r rate rep; do
     TRAFFIC_EXPECTED_WORKERS=1 \
     TRAFFIC_MAX_INFLIGHT=3000
 
-  runid=$(make cluster-traffic-results | tail -1 | sed 's|.*/||;s|\.jsonl.*||')
+  runid=$(make cluster-traffic-results | tail -1 | sed -n 's|.*cluster/\([0-9A-Za-z-]*\)\.jsonl.*|\1|p')
   echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') rate=$rate rep=$rep run_id=$runid" >> "$order_file"
   echo "--- done: rate=$rate rep=$rep run_id=$runid"
 done
