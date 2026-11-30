@@ -77,11 +77,15 @@ resource "aws_eks_access_entry" "admin" {
 }
 
 resource "aws_eks_access_policy_association" "admin" {
-  for_each = aws_eks_access_entry.admin
+  # Same static keys as aws_eks_access_entry.admin: for_each over the entry
+  # RESOURCE itself (instead of the principals) derives keys from
+  # attributes unknown until apply and aborts every plan/import that runs
+  # while the entry is pending creation (observed 2026-11-30 bring-up).
+  for_each = toset(var.admin_principals)
 
-  cluster_name  = each.value.cluster_name
+  cluster_name  = aws_eks_access_entry.admin[each.key].cluster_name
   policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-  principal_arn = each.value.principal_arn
+  principal_arn = each.value
 
   access_scope {
     type = "cluster"

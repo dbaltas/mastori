@@ -75,7 +75,10 @@ resource "aws_route_table" "public" {
 }
 
 resource "aws_route_table_association" "public" {
-  count = length(aws_subnet.public)
+  # Static count: length(aws_subnet.public) is unknown while the subnet is
+  # pending create/import and aborts the whole plan (observed 2026-11-30);
+  # the subnet itself has a static count = 1.
+  count = 1
 
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public.id
