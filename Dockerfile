@@ -1,7 +1,7 @@
 # Digest pins (2026-11-24, review low): golang:1.27-alpine and
 # distroless/static-debian12:nonroot index digests; bump by re-resolving the
 # tags, not by silently re-pulling.
-FROM --platform=$BUILDPLATFORM golang@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+FROM --platform=$BUILDPLATFORM golang@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
